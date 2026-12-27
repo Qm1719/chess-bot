@@ -36,10 +36,10 @@ from typing import Any
 # Fast-edit config (change here)
 # -------------------------
 
-GAME_ID = os.environ.get("SMOKE_GAME_ID", "y6uQvMkg").strip()
+GAME_ID = os.environ.get("SMOKE_GAME_ID", "0qye11qy").strip()
 BOT_USER = (
     os.environ.get("LICHESS_BOT_NAME", "").strip()
-    or os.environ.get("SELFTRAIN_BOT_USER", "nmai252").strip()
+    or os.environ.get("SELFTRAIN_BOT_USER", "nmai252withnnue").strip()
 )
 
 # Lichess token is optional for many exports; set if you hit rate limits / private games.

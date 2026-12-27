@@ -585,3 +585,20 @@ def repetition_counts_along_uci_line(start_fen: str, uci_moves: list[str]) -> di
         counts[p.key] = counts.get(p.key, 0) + 1
     return counts
 
+
+def key_history_along_uci_line(start_fen: str, uci_moves: list[str]) -> list[int]:
+    """Ordered zobrist keys from start_fen through each move (for SF upcoming_repetition)."""
+    p = Position.from_fen(start_fen)
+    keys: list[int] = [int(p.key)]
+    for uci in uci_moves:
+        mv = None
+        for m in p.legal_moves():
+            if m.uci() == uci:
+                mv = m
+                break
+        if mv is None:
+            break
+        p.push(mv)
+        keys.append(int(p.key))
+    return keys
+

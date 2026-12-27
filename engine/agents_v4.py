@@ -65,20 +65,24 @@ class SkillConfig:
     disable_nnue: bool = False
     quick_depth_cap: int | None = None       # clamp iterative deepening (e.g. 3)
     always_second_best: bool = False         # always take score‑rank‑2 root move after search
+    min_search_depth: int = 3              # level 10: require this ID depth before time cuts
+
+
+DEFAULT_MIN_SEARCH_DEPTH = 3
 
 
 def _skill_for_level(level: int) -> SkillConfig:
     # 10 = full v4; presets per assignment spec for 9 … 2 (1 = RandomAgent elsewhere).
     m = {
         10: SkillConfig(),
-        9: SkillConfig(no_opening_book=True, no_exp_book=True, no_syzygy=True),
-        8: SkillConfig(shallow_one_prob=0.50),
-        7: SkillConfig(second_best_prob=0.10),
-        6: SkillConfig(disable_nnue=True),
-        5: SkillConfig(disable_nnue=True, quick_depth_cap=3),
-        4: SkillConfig(quick_depth_cap=3),
-        3: SkillConfig(always_second_best=True),
-        2: SkillConfig(disable_nnue=True, always_second_best=True),
+        9: SkillConfig(no_opening_book=True, no_exp_book=True, no_syzygy=True, min_search_depth=1),
+        8: SkillConfig(shallow_one_prob=0.50, min_search_depth=1),
+        7: SkillConfig(second_best_prob=0.10, min_search_depth=1),
+        6: SkillConfig(disable_nnue=True, min_search_depth=1),
+        5: SkillConfig(disable_nnue=True, quick_depth_cap=3, min_search_depth=1),
+        4: SkillConfig(quick_depth_cap=3, min_search_depth=1),
+        3: SkillConfig(always_second_best=True, min_search_depth=1),
+        2: SkillConfig(disable_nnue=True, always_second_best=True, min_search_depth=1),
     }
     return m.get(level, SkillConfig())
 
@@ -143,40 +147,139 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-def _root_avoid_immediate_threefold(
-    pos: Position,
-    moves: list[Move],
-    *,
-    repetition_base: dict[int, int] | None,
-) -> list[Move]:
-    """
-    If we are materially ahead and repetition history is known, avoid root moves
-    that would make the current position occur for the 3rd time (immediate draw),
-    *when* that can be detected from `repetition_base`.
+def _search_deadline_for_depth(depth: int, min_d: int, deadline: float | None) -> float | None:
+    if depth <= min_d:
+        return None
+    return deadline
 
-    This complements alpha-beta's threefold handling: a 1-ply "finish the game" draw
-    can be missed as a "best move" if the search doesn't see the termination clearly.
-    """
-    if repetition_base is None:
-        return moves
-    try:
-        bal = _material_balance_cp(pos)
-    except Exception:
-        bal = 0
-    min_cp = _env_int("V4_ROOT_REP_AVOID_MIN_CP", 200)
-    if bal < min_cp:
-        return moves
 
-    kept: list[Move] = []
-    for mv in moves:
+def _immediate_mate_move(pos: Position) -> Move | None:
+    """One-ply checkmate — instant, bypasses min-search-depth floor."""
+    for mv in pos.legal_moves():
         u = pos.push(mv)
         try:
-            nxt = int(repetition_base.get(int(pos.key), 0) or 0) + 1
+            if not list(pos.legal_moves()) and pos.in_check(pos.side):
+                return mv
         finally:
             pos.pop(u)
-        if nxt < 3:
-            kept.append(mv)
-    return kept if kept else moves
+    return None
+
+
+def _value_draw(nodes: int) -> int:
+    """Stockfish draw score: ±1 cp noise to avoid threefold blindness in search."""
+    return -1 + (nodes & 2)
+
+
+def _upcoming_repetition(
+    pos: Position,
+    key_hist: list[int],
+    ply: int,
+    rep: dict[int, int],
+) -> bool:
+    """
+    Stockfish-style upcoming_repetition: a draw by repetition is reachable soon.
+
+    Uses full game key history (non-consecutive repeats count) within the rule-50 window.
+    """
+    end = min(int(pos.halfmove), len(key_hist) - 1)
+    if end < 3:
+        return False
+
+    cur = int(pos.key)
+    for m in pos.legal_moves():
+        u = pos.push(m)
+        try:
+            if int(rep.get(int(pos.key), 0) or 0) + 1 >= 3:
+                return True
+        finally:
+            pos.pop(u)
+
+    n = len(key_hist)
+    for i in range(3, end + 1, 2):
+        idx = n - 1 - i
+        if idx < 0:
+            break
+        if int(key_hist[idx]) != cur:
+            continue
+        if ply > i:
+            return True
+        if int(rep.get(cur, 0) or 0) >= 2:
+            return True
+    return False
+
+
+def _root_move_third_occurrence(pos: Position, mv: Move, game_rep: dict[int, int]) -> bool:
+    u = pos.push(mv)
+    try:
+        key = int(pos.key)
+        return int(game_rep.get(key, 0) or 0) >= 2
+    finally:
+        pos.pop(u)
+
+
+def _root_move_upcoming_repetition(
+    pos: Position,
+    mv: Move,
+    game_rep: dict[int, int],
+    key_hist: list[int],
+) -> bool:
+    u = pos.push(mv)
+    try:
+        rep = dict(game_rep)
+        rep[int(pos.key)] = int(rep.get(int(pos.key), 0) or 0) + 1
+        kh = list(key_hist) + [int(pos.key)]
+        return _upcoming_repetition(pos, kh, 0, rep)
+    finally:
+        pos.pop(u)
+
+
+def _clearly_winning(pos: Position) -> bool:
+    if _material_balance_cp(pos) >= 200:
+        return True
+    return _eval_current(pos) >= 120
+
+
+def _filter_repetition_draw_moves(
+    pos: Position,
+    moves: list[Move],
+    game_rep: dict[int, int],
+    key_hist: list[int],
+) -> list[Move]:
+    if not _clearly_winning(pos):
+        return moves
+    safe = [
+        m
+        for m in moves
+        if not _root_move_third_occurrence(pos, m, game_rep)
+        and not _root_move_upcoming_repetition(pos, m, game_rep, key_hist)
+    ]
+    return safe if safe else list(moves)
+
+
+def _pick_best_static_among(
+    pos: Position,
+    moves: list[Move],
+    time_limit_s: float | None,
+) -> Move:
+    best = moves[0]
+    best_sc = -10**18
+    for mv in moves:
+        defl = _pawn_deflection_bonus(pos, mv, depth=4)
+        tb_simpl = _tb_simplify_bonus(pos, mv, time_limit_s=time_limit_s)
+        qtrade = _queen_trade_bonus(pos, mv)
+        u = pos.push(mv)
+        try:
+            sc = -_eval_current(pos)
+            sc += defl // 3000
+            sc += tb_simpl // 6000
+            sc += qtrade // 6000
+            sc += _static_root_promo_bias(mv)
+        finally:
+            pos.pop(u)
+        if sc > best_sc:
+            best_sc = sc
+            best = mv
+    return best
 
 
 class _SearchTimeout(Exception):
@@ -184,6 +287,15 @@ class _SearchTimeout(Exception):
 
 
 _MAX_PLY = 64
+
+# One-ply static root: NNUE often prefers underpromos by <100cp; default to queen.
+_STATIC_QUEEN_PROMO_BIAS_CP = 100
+
+
+def _static_root_promo_bias(mv: Move) -> int:
+    if mv.promo == 4:
+        return _STATIC_QUEEN_PROMO_BIAS_CP
+    return 0
 
 
 def _mv_key(m: Move) -> tuple[int, int, int]:
@@ -289,67 +401,6 @@ def _material_balance_cp(pos: Position) -> int:
     # Positive = white up; convert to stm perspective at end.
     bal = w - b
     return bal if pos.side == WHITE else -bal
-
-
-def _draw_score_stm(pos: Position) -> int:
-    """
-    Draw score (centipawns) from stm perspective; contempt when materially unbalanced.
-
-    Tunable via V4_DRAW_CONTEMPT_DIV (default 20) and V4_DRAW_CONTEMPT_CAP (default 50).
-    """
-    try:
-        bal = _material_balance_cp(pos)
-    except Exception:
-        bal = 0
-    div = _env_int("V4_DRAW_CONTEMPT_DIV", 20)
-    if div < 1:
-        div = 1
-    cap = _env_int("V4_DRAW_CONTEMPT_CAP", 50)
-    if cap < 0:
-        cap = 0
-    c = min(cap, abs(int(bal)) // div)
-    if bal > 0:
-        return -c
-    if bal < 0:
-        return c
-    return 0
-
-
-def _upcoming_repetition_within_2ply(pos: Position, rep: dict[int, int]) -> bool:
-    """
-    True if some line from this node reaches a position key count >= 3 within 2 plies.
-
-    Mirrors the idea of Stockfish's upcoming_repetition: clamp optimistic bounds when
-    a third occurrence is reachable before the terminal threefold check fires.
-    """
-    max_br = _env_int("V4_UPCOMING_REP_MAX_MOVES", 16)
-    moves = list(pos.legal_moves())
-    if len(moves) > max_br:
-        return False
-    for m in moves:
-        u = pos.push(m)
-        try:
-            r1 = dict(rep)
-            k1 = int(pos.key)
-            r1[k1] = r1.get(k1, 0) + 1
-            if r1[k1] >= 3:
-                return True
-            moves2 = list(pos.legal_moves())
-            if len(moves2) > max_br:
-                continue
-            for m2 in moves2:
-                u2 = pos.push(m2)
-                try:
-                    r2 = dict(r1)
-                    k2 = int(pos.key)
-                    r2[k2] = r2.get(k2, 0) + 1
-                    if r2[k2] >= 3:
-                        return True
-                finally:
-                    pos.pop(u2)
-        finally:
-            pos.pop(u)
-    return False
 
 
 def _king_comfort_safe(pos: Position) -> bool:
@@ -1089,6 +1140,7 @@ def _eval_current(pos: Position) -> int:
             # Back-compat: absolute cp head blended with baseline.
             n = _nnue.score_white(pos)
             s = int((1.0 - a) * s + a * n)
+    s = int(s - s * int(pos.halfmove) / 199)  # SF: damp eval when shuffling (rule50)
     return s if pos.side == WHITE else -s
 
 
@@ -1102,6 +1154,7 @@ def _alpha_beta(
     killers: list[list[tuple[int, int, int] | None]],
     history: dict[tuple[int, int, int], int],
     rep: dict[int, int],
+    key_hist: list[int],
     ply: int,
     deadline: float | None,
     pv: bool,
@@ -1114,30 +1167,24 @@ def _alpha_beta(
 
     # 50-move rule: 100 halfmoves with no pawn move/capture.
     if pos.halfmove >= 100:
-        return _draw_score_stm(pos)
+        return _value_draw(nodes_ref[0])
     # Threefold repetition: same position (key) three times (game history + search path).
     if rep.get(pos.key, 0) >= 3:
-        return _draw_score_stm(pos)
+        return _value_draw(nodes_ref[0])
 
-    # Stockfish-style: if a third repetition is reachable within 2 plies, raise a
-    # pessimistic lower bound toward the draw score when materially ahead (reduces
-    # aimless shuffles that search as if the draw were still far away).
+    # Stockfish: upcoming repetition raises alpha toward draw (non-root, below draw window).
     if (
         ply > 0
         and (not pv)
+        and alpha < 0
         and _env_int("V4_UPCOMING_REP_EN", 1) != 0
+        and _upcoming_repetition(pos, key_hist, ply, rep)
     ):
-        try:
-            bal_up = _material_balance_cp(pos)
-        except Exception:
-            bal_up = 0
-        min_adv = _env_int("V4_UPCOMING_REP_MIN_CP", 150)
-        if bal_up >= min_adv and _upcoming_repetition_within_2ply(pos, rep):
-            ds = _draw_score_stm(pos)
-            if alpha < ds:
-                alpha = ds
-                if alpha >= beta:
-                    return alpha
+        ds = _value_draw(nodes_ref[0])
+        if alpha < ds:
+            alpha = ds
+            if alpha >= beta:
+                return alpha
 
     moves = list(pos.legal_moves())
     if not moves:
@@ -1146,7 +1193,9 @@ def _alpha_beta(
         return 0
 
     if depth <= 0:
-        return _quiescence(pos, alpha, beta, nodes_ref, tt, ply, deadline, stop_event=stop_event)
+        return _quiescence(
+            pos, alpha, beta, nodes_ref, tt, rep, key_hist, ply, deadline, stop_event=stop_event
+        )
 
     key = pos.key
     hit, tt_score, tt_best = tt.probe(key, depth, alpha, beta)
@@ -1210,6 +1259,7 @@ def _alpha_beta(
         defl = _pawn_deflection_bonus(pos, mv, depth)
         u = pos.push(mv)
         rep[pos.key] = rep.get(pos.key, 0) + 1
+        key_hist.append(int(pos.key))
         try:
             # Conservative extensions
             ext = 1 if pos.in_check(pos.side) else 0  # giving-check extension
@@ -1237,12 +1287,14 @@ def _alpha_beta(
                 killers,
                 history,
                 rep,
+                key_hist,
                 ply + 1,
                 deadline,
                 pv and i == 0,
                 stop_event=stop_event,
             )
         finally:
+            key_hist.pop()
             rep[pos.key] -= 1
             if rep[pos.key] <= 0:
                 rep.pop(pos.key, None)
@@ -1271,6 +1323,8 @@ def _quiescence(
     beta: int,
     nodes_ref: list[int],
     tt: TranspositionTable,
+    rep: dict[int, int],
+    key_hist: list[int],
     ply: int,
     deadline: float | None,
     qdepth: int = 8,
@@ -1281,6 +1335,20 @@ def _quiescence(
     if stop_event is not None and (nodes_ref[0] & 2047) == 0 and getattr(stop_event, "is_set", lambda: False)():
         raise _SearchTimeout()
     _raise_if_time_up(deadline, nodes_ref[0])
+
+    if pos.halfmove >= 100 or rep.get(pos.key, 0) >= 3:
+        return _value_draw(nodes_ref[0])
+    if (
+        ply > 0
+        and alpha < 0
+        and _env_int("V4_UPCOMING_REP_EN", 1) != 0
+        and _upcoming_repetition(pos, key_hist, ply, rep)
+    ):
+        ds = _value_draw(nodes_ref[0])
+        if alpha < ds:
+            alpha = ds
+            if alpha >= beta:
+                return alpha
 
     stand_pat = _eval_current(pos)
     if stand_pat >= beta:
@@ -1300,6 +1368,8 @@ def _quiescence(
         if see(pos, mv) < 0 and stand_pat + see(pos, mv) + 50 < alpha:
             continue
         u = pos.push(mv)
+        rep[pos.key] = rep.get(pos.key, 0) + 1
+        key_hist.append(int(pos.key))
         try:
             score = -_quiescence(
                 pos,
@@ -1307,6 +1377,8 @@ def _quiescence(
                 -alpha,
                 nodes_ref,
                 tt,
+                rep,
+                key_hist,
                 ply + 1,
                 deadline,
                 qdepth - 1,
@@ -1314,6 +1386,10 @@ def _quiescence(
                 stop_event=stop_event,
             )
         finally:
+            key_hist.pop()
+            rep[pos.key] -= 1
+            if rep[pos.key] <= 0:
+                rep.pop(pos.key, None)
             pos.pop(u)
         if score >= beta:
             return beta
@@ -1341,6 +1417,8 @@ def _quiescence(
 
         for mv in checks:
             u = pos.push(mv)
+            rep[pos.key] = rep.get(pos.key, 0) + 1
+            key_hist.append(int(pos.key))
             try:
                 score = -_quiescence(
                     pos,
@@ -1348,6 +1426,8 @@ def _quiescence(
                     -alpha,
                     nodes_ref,
                     tt,
+                    rep,
+                    key_hist,
                     ply + 1,
                     deadline,
                     qdepth - 1,
@@ -1355,6 +1435,10 @@ def _quiescence(
                     stop_event=stop_event,
                 )
             finally:
+                key_hist.pop()
+                rep[pos.key] -= 1
+                if rep[pos.key] <= 0:
+                    rep.pop(pos.key, None)
                 pos.pop(u)
             if score >= beta:
                 return beta
@@ -1369,6 +1453,7 @@ def _score_root_moves_for_substitute(
     depth_full: int,
     deadline: float | None,
     repetition_base: dict[int, int] | None,
+    key_history: list[int] | None,
     tt: TranspositionTable,
     stop_event=None,
 ) -> list[tuple[int, Move]]:
@@ -1385,11 +1470,13 @@ def _score_root_moves_for_substitute(
     ranked: list[tuple[int, Move]] = []
 
     rep0 = dict(repetition_base) if repetition_base else {pos.key: 1}
+    kh0 = list(key_history) if key_history else [int(pos.key)]
 
     for mv in moves:
         _raise_if_time_up(deadline, nodes_ref[0])
         u = pos.push(mv)
         rep0[pos.key] = rep0.get(pos.key, 0) + 1
+        kh1 = kh0 + [int(pos.key)]
         try:
             sc = -_alpha_beta(
                 pos,
@@ -1401,6 +1488,7 @@ def _score_root_moves_for_substitute(
                 killers,
                 history,
                 rep0,
+                kh1,
                 1,
                 deadline,
                 True,
@@ -1432,8 +1520,9 @@ class RandomAgent:
         time_limit_s: float | None = None,
         stop_event=None,
         repetition_base: dict[int, int] | None = None,
+        key_history: list[int] | None = None,
     ):
-        del time_limit_s, repetition_base
+        del time_limit_s, repetition_base, key_history
         self.last_info_string = None
         moves = list(pos.legal_moves())
         if not moves:
@@ -1453,6 +1542,7 @@ class MinimaxAgent:
         self.base_depth = 7  # nominal v4 deepening cap (levels use SkillConfig clamps)
         self._tt = TranspositionTable()
         self.last_info_string: str | None = None
+        self._last_root_avg_score: float | None = None
 
     @property
     def name(self) -> str:
@@ -1465,7 +1555,7 @@ class MinimaxAgent:
             tok_nn = _EVAL_NO_NNUE.set(True)
         try:
             self._choose_move_inner(
-                pos, time_limit_s, stop_event, None, pondering=True
+                pos, time_limit_s, stop_event, None, None, pondering=True
             )
         finally:
             if tok_nn is not None:
@@ -1477,13 +1567,21 @@ class MinimaxAgent:
         time_limit_s: float | None = None,
         stop_event=None,
         repetition_base: dict[int, int] | None = None,
+        key_history: list[int] | None = None,
+        search_time=None,
     ) -> Move | None:
         tok_nn = None
         if self._skill.disable_nnue:
             tok_nn = _EVAL_NO_NNUE.set(True)
         try:
             return self._choose_move_inner(
-                pos, time_limit_s, stop_event, repetition_base, pondering=False
+                pos,
+                time_limit_s,
+                stop_event,
+                repetition_base,
+                key_history,
+                search_time,
+                pondering=False,
             )
         finally:
             if tok_nn is not None:
@@ -1495,10 +1593,22 @@ class MinimaxAgent:
         time_limit_s: float | None = None,
         stop_event=None,
         repetition_base: dict[int, int] | None = None,
+        key_history: list[int] | None = None,
+        search_time=None,
         *,
         pondering: bool = False,
     ) -> Move | None:
+        from timeman import SearchTime, should_stop_iteration
+
         self.last_info_string = None
+        key_hist = list(key_history) if key_history else [int(pos.key)]
+
+        st = search_time
+        if st is None and time_limit_s is not None:
+            overhead_ms = _env_int("V4_MOVE_OVERHEAD_MS", 120)
+            st = SearchTime.from_seconds(time_limit_s, move_overhead_ms=overhead_ms)
+        if st is not None:
+            time_limit_s = st.maximum_s
 
         cfg = self._skill
 
@@ -1532,33 +1642,6 @@ class MinimaxAgent:
         syzygy_candidates: set[str] | None = None
         if not pondering and not cfg.no_syzygy:
             try:
-                force_syzygy = _env_int("V4_SYZYGY_FORCE", 1) != 0
-            except Exception:
-                force_syzygy = True
-            if force_syzygy:
-                try:
-                    bm1 = probe_bestmove(pos.to_fen())
-                except Exception:
-                    bm1 = None
-                if bm1:
-                    for m in pos.legal_moves():
-                        if m.uci() == bm1:
-                            try:
-                                from syzygy_345 import probe_info as _probe_info  # type: ignore
-
-                                inf = _probe_info(pos.to_fen())
-                            except Exception:
-                                inf = None
-                            if isinstance(inf, dict):
-                                self.last_info_string = (
-                                    f"syzygy force pieces={inf.get('pieces')} "
-                                    f"wdl={inf.get('wdl')} best={inf.get('bestmove')} "
-                                    f"best_wdl={inf.get('best_wdl')} best_dtz={inf.get('best_dtz')}"
-                                )
-                            else:
-                                self.last_info_string = f"syzygy force best={bm1}"
-                            return m
-            try:
                 cands = probe_bestmoves(pos.to_fen())
             except Exception:
                 cands = None
@@ -1589,27 +1672,31 @@ class MinimaxAgent:
         moves = list(pos.legal_moves())
         if not moves:
             return None
+
+        if not pondering and repetition_base is not None:
+            n_before = len(moves)
+            moves = _filter_repetition_draw_moves(pos, moves, repetition_base, key_hist)
+            if len(moves) < n_before:
+                msg = f"avoid_rep kept={len(moves)}"
+                self.last_info_string = (
+                    (self.last_info_string + " " if self.last_info_string else "") + msg
+                )
+
         if len(moves) == 1:
             if pondering:
                 return None
             return moves[0]
 
+        if not pondering:
+            mi1 = _immediate_mate_move(pos)
+            if mi1 is not None:
+                self.last_info_string = f"mate_in_1 {mi1.uci()}"
+                return mi1
+
         if syzygy_candidates:
             filtered = [m for m in moves if m.uci() in syzygy_candidates]
             if filtered:
                 moves = filtered
-
-        # Root safety: if repetition history is known, don't pick a 1-ply line that
-        # would immediately end the game as a threefold when we're up material.
-        try:
-            before = len(moves)
-            moves = _root_avoid_immediate_threefold(pos, moves, repetition_base=repetition_base)
-            if before and len(moves) < before:
-                self.last_info_string = (self.last_info_string + " " if self.last_info_string else "") + (
-                    f"root_rep_filter {before}->{len(moves)}"
-                )
-        except Exception:
-            pass
 
         # Simple conversion rule: if we're ahead and can immediately trade queens
         # safely, do it. This avoids perpetual-check resources and simplifies winning
@@ -1692,16 +1779,18 @@ class MinimaxAgent:
                 pass
             return cur_best
 
-        # Safety margin: aim to stop a bit before the external time limit.
-        # This is important because the search only checks the deadline periodically.
-        if time_limit_s is not None and time_limit_s > 0:
+        # Hard deadline: maximum budget minus move overhead (SF timeman maximum).
+        if st is not None:
+            overhead_s = st.move_overhead_ms / 1000.0
+            budget_s = max(0.0, st.maximum_s - overhead_s)
+            deadline = time.perf_counter() + budget_s if budget_s > 0 else None
+        elif time_limit_s is not None and time_limit_s > 0:
             try:
                 overhead_ms = int(os.environ.get("V4_MOVE_OVERHEAD_MS", "120"))
             except Exception:
                 overhead_ms = 120
             overhead_s = max(0.0, min(1.0, overhead_ms / 1000.0))
             budget_s = max(0.0, time_limit_s - overhead_s)
-            # Additional fractional safety.
             budget_s = max(0.0, budget_s * 0.92)
             deadline = time.perf_counter() + budget_s
         else:
@@ -1728,40 +1817,30 @@ class MinimaxAgent:
             sc += defl // 3000
             sc += tb_simpl // 6000
             sc += qtrade // 6000
+            sc += _static_root_promo_bias(mv)
             pos.pop(u)
             root_hist[_mv_key(mv)] = sc
             if sc > best_static:
                 best_static = sc
                 best = mv
         history.update(root_hist)
+        root_static_scores = sorted(root_hist.values(), reverse=True)
+        static_root_gap_cp = (
+            root_static_scores[0] - root_static_scores[1] if len(root_static_scores) >= 2 else 0
+        )
 
-        # Low-time strategy: don't start expensive ID/aspiration when time is tiny.
-        # In 10+0 this matters in time trouble: better a decent move fast than a blunder late.
-        if time_limit_s is not None and time_limit_s <= 0.05:
-            return _apply_root_overrides(best)
+        min_d = max(1, cfg.min_search_depth)
 
         last_score = 0
-        last_best_uci: str | None = None
-        stable_iters = 0
+        prev_best_uci: str | None = None
+        iter_values = [0, 0, 0, 0]
+        iter_idx = 0
+        best_previous_avg = self._last_root_avg_score or 0.0
+        last_best_move_depth = 0
+        best_move_changes = 0
+        previous_time_reduction = 1.0
         t_start = time.perf_counter()
         info = _search_info_enabled()
-
-        # Don't "easy-stop" too early in tactical positions (exposed kings, forcing threats).
-        # This prevents missing quiet deflections like e6 (threat + win material) that only
-        # show up a ply later.
-        tactical_root = False
-        try:
-            for m in moves:
-                if _is_capture(pos, m):
-                    continue
-                if _gives_check(pos, m):
-                    tactical_root = True
-                    break
-                if _pawn_storm_bonus(pos, m, depth=2):
-                    tactical_root = True
-                    break
-        except Exception:
-            tactical_root = False
 
         # Iterative deepening + aspiration windows
         # If we have a real clock, allow deeper search; mates in 4/5 need ~8–10 plies
@@ -1772,27 +1851,60 @@ class MinimaxAgent:
         if cfg.shallow_one_prob > 0 and random.random() < cfg.shallow_one_prob:
             max_depth = min(max_depth, 1)
 
+        if cfg.shallow_one_prob > 0 and random.random() < cfg.shallow_one_prob:
+            max_depth = min(max_depth, 1)
+        if cfg.min_search_depth > 1:
+            max_depth = max(max_depth, min_d)
+
         low_time = time_limit_s is not None and time_limit_s <= 0.20
         last_finished_depth = 0
         for d in range(1, max_depth + 1):
+            if d > min_d and (
+                (stop_event is not None and stop_event.is_set())
+                or (deadline is not None and time.perf_counter() >= deadline)
+            ):
+                break
+            dl = _search_deadline_for_depth(d, min_d, deadline)
+            nodes_at_depth = nodes_ref[0]
+            search_aborted = False
             if low_time:
                 # Avoid aspiration re-search loops under low time.
                 alpha, beta = -10**9, 10**9
                 try:
                     rep = dict(repetition_base) if repetition_base else {pos.key: 1}
-                    score = _alpha_beta(pos, d, alpha, beta, nodes_ref, self._tt, killers, history, rep, 0, deadline, True, stop_event=stop_event)
+                    score = _alpha_beta(
+                        pos, d, alpha, beta, nodes_ref, self._tt, killers, history, rep,
+                        key_hist, 0, dl, True, stop_event=stop_event,
+                    )
                 except _SearchTimeout:
-                    return _apply_root_overrides(best)
-                last_score = score
+                    if last_finished_depth >= min_d:
+                        return _apply_root_overrides(best)
+                    search_aborted = True
+                else:
+                    last_score = score
             else:
                 alpha = last_score - 50
                 beta = last_score + 50
                 while True:
+                    if d > min_d and (
+                        (stop_event is not None and stop_event.is_set())
+                        or (deadline is not None and time.perf_counter() >= deadline)
+                    ):
+                        if last_finished_depth >= min_d:
+                            return _apply_root_overrides(best)
+                        search_aborted = True
+                        break
                     try:
                         rep = dict(repetition_base) if repetition_base else {pos.key: 1}
-                        score = _alpha_beta(pos, d, alpha, beta, nodes_ref, self._tt, killers, history, rep, 0, deadline, True, stop_event=stop_event)
+                        score = _alpha_beta(
+                            pos, d, alpha, beta, nodes_ref, self._tt, killers, history, rep,
+                            key_hist, 0, dl, True, stop_event=stop_event,
+                        )
                     except _SearchTimeout:
-                        return _apply_root_overrides(best)
+                        if last_finished_depth >= min_d:
+                            return _apply_root_overrides(best)
+                        search_aborted = True
+                        break
                     if score <= alpha:
                         alpha -= 200
                         continue
@@ -1801,6 +1913,8 @@ class MinimaxAgent:
                         continue
                     last_score = score
                     break
+            if search_aborted:
+                break
 
             _, _, tt_best = self._tt.probe(pos.key, 0, -10**9, 10**9)
             if tt_best is not None:
@@ -1824,23 +1938,32 @@ class MinimaxAgent:
 
             last_finished_depth = d
 
-            # Dynamic stopping ("easy move") — see submission v3/agents.py.
-            if deadline is not None and time_limit_s and time_limit_s > 0:
-                cur_uci = best.uci()
-                if last_best_uci is not None and cur_uci == last_best_uci and abs(last_score - score) <= 15:
-                    stable_iters += 1
-                else:
-                    stable_iters = 0
-                last_best_uci = cur_uci
-                last_score = score
+            if prev_best_uci is not None and prev_best_uci != best.uci():
+                best_move_changes += 1
+                last_best_move_depth = d
+            prev_best_uci = best.uci()
 
-                elapsed = time.perf_counter() - t_start
-                min_spend = 0.05 if len(moves) <= 3 else 0.10
-                frac = 0.18 if len(moves) <= 3 else (0.28 if len(moves) <= 8 else 0.38)
-                # In tactical roots (any checking move exists), don't stop before we
-                # could reasonably see short mates.
-                min_depth_for_easy_stop = 9 if tactical_root else 4
-                if d >= min_depth_for_easy_stop and stable_iters >= 2 and elapsed >= max(min_spend, time_limit_s * frac):
+            if st is not None and deadline is not None:
+                elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+                nodes_this_depth = max(0, nodes_ref[0] - nodes_at_depth)
+                stop, previous_time_reduction = should_stop_iteration(
+                    elapsed_ms=elapsed_ms,
+                    search_time=st,
+                    completed_depth=d,
+                    best_value=last_score,
+                    iter_value_at_idx=iter_values[iter_idx],
+                    best_previous_average_score=best_previous_avg,
+                    last_best_move_depth=last_best_move_depth,
+                    best_move_changes=best_move_changes,
+                    previous_time_reduction=previous_time_reduction,
+                    n_root_moves=len(moves),
+                    nodes_this_depth=nodes_this_depth,
+                    total_nodes=nodes_ref[0],
+                    static_root_gap_cp=static_root_gap_cp,
+                )
+                iter_values[iter_idx] = last_score
+                iter_idx = (iter_idx + 1) & 3
+                if stop and d >= min_d:
                     break
 
         if pondering:
@@ -1855,18 +1978,24 @@ class MinimaxAgent:
             if deadline is None or (deadline - time.perf_counter()) > 0.06:
                 try:
                     ranked = _score_root_moves_for_substitute(
-                        pos, moves, rank_d, deadline, repetition_base, self._tt, stop_event
+                        pos, moves, rank_d, deadline, repetition_base, key_hist, self._tt, stop_event
                     )
                     if len(ranked) >= 2:
                         pick = ranked[1][1]
                 except (_SearchTimeout, Exception):
                     pass
 
+        self._last_root_avg_score = float(last_score)
+
         return _apply_root_overrides(pick)
 
 
 def get_agent(level: int):
+    from level_policy import clamp_level, is_level_allowed
+
     lv = max(1, min(10, int(level)))
+    if not is_level_allowed(lv):
+        lv = clamp_level(lv)
     if lv <= 1:
         return RandomAgent()
     return MinimaxAgent(lv)

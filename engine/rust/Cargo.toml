@@ -1,0 +1,19 @@
+[package]
+name = "chess-bot-rust"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "chess-bot-rust"
+path = "src/main.rs"
+
+[dependencies]
+shakmaty = "0.29"
+shakmaty-syzygy = "0.27"
+rusqlite = { version = "0.32", features = ["bundled"] }
+libloading = "0.8"
+rand = "0.8"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

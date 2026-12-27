@@ -2,7 +2,7 @@ $ErrorActionPreference = "Stop"
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Resolve-Path (Join-Path $here "..\..")  # Chess2/
-$sf   = Join-Path $root "stockfish\src"
+$sf   = Join-Path $root "engine\stockfish\src"
 
 $outDir = $here
 $outDll = Join-Path $outDir "sf_nnue_bridge.dll"

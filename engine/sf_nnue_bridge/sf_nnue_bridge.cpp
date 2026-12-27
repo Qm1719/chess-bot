@@ -7,6 +7,8 @@
 //   - sf_nnue_init(evalfile_path_big)  — small net: same dir + EvalFileDefaultNameSmall
 //   - sf_nnue_eval_cp(bb12, side_to_move)  — legacy; FEN omits castling/ep
 //   - sf_nnue_eval_cp_fen(fen)  — preferred: full FEN from the Python engine
+//   - sf_nnue_root / push / push_null / pop / eval_inc — incremental evaluation
+//     along a search line (single-threaded; used by the Rust engine)
 //   - sf_nnue_close()
 //
 // Build: see build_mingw.ps1 in this folder.
@@ -24,6 +26,7 @@
 #include "../../stockfish/src/nnue/network.h"  // Networks, NetworkBig/Small
 #include "../../stockfish/src/nnue/nnue_accumulator.h"
 #include "../../stockfish/src/position.h"
+#include "../../stockfish/src/tt.h"
 #include "../../stockfish/src/types.h"
 #include "../../stockfish/src/uci.h"
 
@@ -119,9 +122,93 @@ int eval_white_cp_from_position(Position& pos) {
     return UCIEngine::to_cp(w, pos);
 }
 
+// Incremental search line: one position plus its accumulator stack.
+constexpr int kMaxLine = 240;  // below Stockfish's MAX_PLY accumulator capacity
+
+struct Line {
+    Position                      pos;
+    StateInfo                     states[kMaxLine + 1];
+    Move                          moves[kMaxLine + 1];
+    int                           size = 0;
+    Eval::NNUE::AccumulatorStack  accum;
+    TranspositionTable            tt;  // only used as a prefetch target
+};
+Line* g_line = nullptr;
+
 }  // namespace
 
 extern "C" {
+
+// Start a line at `fen`. Returns 0 on success.
+SFNNUE_API int sf_nnue_root(const char* fen_cstr) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_ready || !g_networks || !g_caches || !fen_cstr)
+        return 1;
+    if (!g_line)
+        g_line = new Line();
+    g_line->size = 0;
+    g_line->pos.set(std::string(fen_cstr), false, &g_line->states[0]);
+    g_line->accum.reset();
+    return 0;
+}
+
+// kind: 0 normal, 1 promotion, 2 en passant, 3 castling (to = rook square).
+// promo: Stockfish piece type (2 knight .. 5 queen). Returns 0 on success.
+SFNNUE_API int sf_nnue_push(int from, int to, int kind, int promo) {
+    Line* l = g_line;
+    if (!l || l->size >= kMaxLine)
+        return 1;
+    const Square f = Square(from), t = Square(to);
+    Move         m;
+    switch (kind)
+    {
+    case 1 : m = Move::make<PROMOTION>(f, t, PieceType(promo)); break;
+    case 2 : m = Move::make<EN_PASSANT>(f, t); break;
+    case 3 : m = Move::make<CASTLING>(f, t); break;
+    default : m = Move(f, t);
+    }
+    const bool check = l->pos.gives_check(m);
+    auto [dp, dts]   = l->accum.push();
+    l->size++;
+    l->moves[l->size] = m;
+    l->pos.do_move(m, l->states[l->size], check, dp, dts, nullptr, nullptr);
+    return 0;
+}
+
+SFNNUE_API int sf_nnue_push_null() {
+    Line* l = g_line;
+    if (!l || l->size >= kMaxLine || l->pos.checkers())
+        return 1;
+    l->size++;
+    l->moves[l->size] = Move::null();
+    l->pos.do_null_move(l->states[l->size], l->tt);
+    return 0;
+}
+
+SFNNUE_API void sf_nnue_pop() {
+    Line* l = g_line;
+    if (!l || l->size <= 0)
+        return;
+    const Move m = l->moves[l->size--];
+    if (m == Move::null())
+        l->pos.undo_null_move();
+    else
+    {
+        l->pos.undo_move(m);
+        l->accum.pop();
+    }
+}
+
+// White-centric UCI centipawns for the current position of the line.
+SFNNUE_API int sf_nnue_eval_inc() {
+    Line* l = g_line;
+    if (!l || !g_ready)
+        return 0;
+    Position& pos = l->pos;
+    Value     v   = pos.checkers() ? Value(Eval::simple_eval(pos))
+                                   : Eval::evaluate(*g_networks, pos, l->accum, *g_caches, 0);
+    return UCIEngine::to_cp(pos.side_to_move() == WHITE ? v : -v, pos);
+}
 
 SFNNUE_API int sf_nnue_init(const char* evalfile_path) {
     std::call_once(g_init_once, init_stockfish_tables);
@@ -201,6 +288,8 @@ SFNNUE_API int sf_nnue_eval_cp_fen(const char* fen_cstr) {
 
 SFNNUE_API void sf_nnue_close() {
     std::lock_guard<std::mutex> lock(g_mutex);
+    delete g_line;
+    g_line = nullptr;
     if (g_caches) {
         delete g_caches;
         g_caches = nullptr;

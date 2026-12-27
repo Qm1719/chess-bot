@@ -262,7 +262,7 @@ _BOOK_BLACK_REPLY_NON_E4D4 = _build_book(_BLACK_REPLY_LINES_NON_E4D4)
 _RNG = secrets.SystemRandom()
 
 
-def pick_book_move(pos: Position, max_fullmove: int = 6) -> Move | None:
+def pick_book_move(pos: Position, max_fullmove: int = 5) -> Move | None:
     """Return a randomized book move if position matches and early enough."""
     if pos.fullmove > max_fullmove:
         return None

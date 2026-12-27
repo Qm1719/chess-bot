@@ -5,6 +5,7 @@ Supports:
   - Human vs AI (choose side)
   - AI vs AI (watch two agents play)
   - AI preset levels 1–10 (L1 Random; L2–L10 handicap variants of v4 — see agents_v4.SkillConfig)
+  - Per-side engine backend: Python (agents_v4) or Rust (oppochess UCI binary)
   - Independent clock presets for White / Black (1, 3, 5, 10, 15 min each): counts down on
     the side to move. AI moves use an online-style slice of remaining time (not the whole clock
     each turn) plus cooperative stop_event; Human-vs-AI spawns short ponder bursts on the human's clock.
@@ -59,18 +60,71 @@ C_ACCENT       = (255, 200,  50)
 # Clock presets shown in menu (minutes per side for the upcoming game).
 TIME_PRESET_MINUTES = (1, 3, 5, 10, 15)
 
-# ── Unicode glyphs ────────────────────────────────────────────────────────────
-_GLYPH = {
-    (KING,   WHITE): '♚', (QUEEN,  WHITE): '♛', (ROOK,   WHITE): '♜',
-    (BISHOP, WHITE): '♝', (KNIGHT, WHITE): '♞', (PAWN,   WHITE): '♟',
-    (KING,   BLACK): '♚', (QUEEN,  BLACK): '♛', (ROOK,   BLACK): '♜',
-    (BISHOP, BLACK): '♝', (KNIGHT, BLACK): '♞', (PAWN,   BLACK): '♟',
+# ── Piece glyphs / fonts (Windows vs Linux/WSL) ───────────────────────────────
+def _is_windows() -> bool:
+    return sys.platform == "win32"
+
+
+# Windows (Segoe UI Symbol): one glyph set, tint fg/outline by side.
+_PIECE_GLYPHS_WIN = {
+    (KING,   WHITE): "♚", (QUEEN,  WHITE): "♛", (ROOK,   WHITE): "♜",
+    (BISHOP, WHITE): "♝", (KNIGHT, WHITE): "♞", (PAWN,   WHITE): "♟",
+    (KING,   BLACK): "♚", (QUEEN,  BLACK): "♛", (ROOK,   BLACK): "♜",
+    (BISHOP, BLACK): "♝", (KNIGHT, BLACK): "♞", (PAWN,   BLACK): "♟",
 }
+
+# Linux/WSL: standard white/black Unicode chess symbols (DejaVu / Noto, etc.).
+_PIECE_GLYPHS_UNIX = {
+    (KING,   WHITE): "♔", (QUEEN,  WHITE): "♕", (ROOK,   WHITE): "♖",
+    (BISHOP, WHITE): "♗", (KNIGHT, WHITE): "♘", (PAWN,   WHITE): "♙",
+    (KING,   BLACK): "♚", (QUEEN,  BLACK): "♛", (ROOK,   BLACK): "♜",
+    (BISHOP, BLACK): "♝", (KNIGHT, BLACK): "♞", (PAWN,   BLACK): "♟",
+}
+
+
+def _piece_glyphs() -> dict[tuple[int, int], str]:
+    return _PIECE_GLYPHS_WIN if _is_windows() else _PIECE_GLYPHS_UNIX
+
+
+def _glyph_for(piece_type_id: int, color: int) -> str:
+    return _piece_glyphs().get((piece_type_id, color), "?")
+
 
 def _glyph(p):
     if p == EMPTY:
-        return ''
-    return _GLYPH.get((piece_type(p), piece_color(p)), '?')
+        return ""
+    return _glyph_for(piece_type(p), piece_color(p))
+
+
+def _sys_font(families: str | tuple[str, ...], size: int, *, bold: bool = False):
+    if isinstance(families, str):
+        name = families
+    else:
+        name = ",".join(families)
+    return pygame.font.SysFont(name, size, bold=bold)
+
+
+def _init_gui_fonts():
+    """Platform-aware UI + piece fonts."""
+    if _is_windows():
+        return {
+            "piece": _sys_font("segoeuisymbol", SQ_SIZE - 12),
+            "ui": _sys_font("segoeui", 18),
+            "ui_b": _sys_font("segoeui", 18, bold=True),
+            "small": _sys_font("segoeui", 14),
+            "title": _sys_font("segoeui", 22, bold=True),
+            "big": _sys_font("segoeui", 36, bold=True),
+        }
+    ui_families = ("dejavusans", "liberationsans", "ubuntu", "cantarell", "sans-serif")
+    piece_families = ("dejavusans", "notosanssymbols", "freeserif", "liberationsans", "sans-serif")
+    return {
+        "piece": _sys_font(piece_families, SQ_SIZE - 12),
+        "ui": _sys_font(ui_families, 18),
+        "ui_b": _sys_font(ui_families, 18, bold=True),
+        "small": _sys_font(ui_families, 14),
+        "title": _sys_font(ui_families, 22, bold=True),
+        "big": _sys_font(ui_families, 36, bold=True),
+    }
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 def sq_to_pixel(s, flipped=False):
@@ -230,13 +284,14 @@ class ChessGUI:
         # Sounds
         self._sounds = self._load_sounds()
 
-        # Fonts
-        self.font_piece   = pygame.font.SysFont('segoeuisymbol', SQ_SIZE - 12, bold=False)
-        self.font_ui      = pygame.font.SysFont('segoeui',  18)
-        self.font_ui_b    = pygame.font.SysFont('segoeui',  18, bold=True)
-        self.font_small   = pygame.font.SysFont('segoeui',  14)
-        self.font_title   = pygame.font.SysFont('segoeui',  22, bold=True)
-        self.font_big     = pygame.font.SysFont('segoeui',  36, bold=True)
+        # Fonts (Segoe on Windows; DejaVu/Noto on Linux/WSL)
+        fonts = _init_gui_fonts()
+        self.font_piece   = fonts["piece"]
+        self.font_ui      = fonts["ui"]
+        self.font_ui_b    = fonts["ui_b"]
+        self.font_small   = fonts["small"]
+        self.font_title   = fonts["title"]
+        self.font_big     = fonts["big"]
 
         self._overlay_surf = pygame.Surface((BOARD_PX, BOARD_PX), pygame.SRCALPHA)
 
@@ -251,8 +306,15 @@ class ChessGUI:
 
         # Modes / levels / clocks (minutes per side, chosen before Start Game)
         self.mode         = 'Human vs AI (Black)'   # default
-        self.ai_level_w   = 10   # see agents_v4.SkillConfig (1 Random … 10 full v4)
-        self.ai_level_b   = 10
+        from level_policy import clamp_level, nnue_available, restricted_levels_text
+
+        _default_lv = 10 if nnue_available() else 6
+        self.ai_level_w   = clamp_level(_default_lv)
+        self.ai_level_b   = clamp_level(_default_lv)
+        self.ai_backend_w = "python"  # "python" | "rust"
+        self.ai_backend_b = "python"
+        self._level_restricted_note = restricted_levels_text()
+        self._rust_backend_note = self._rust_availability_note()
         self.clock_w_min  = 5     # preset index resolves via TIME_PRESET_MINUTES
         self.clock_b_min  = 5
         self.clock_remaining_w = 0.0
@@ -294,9 +356,42 @@ class ChessGUI:
         self._build_game_buttons()
 
     # ── Agent factory ─────────────────────────────────────────────────────────
+    @staticmethod
+    def _rust_availability_note() -> str:
+        try:
+            from rust_agent import rust_available
+
+            if rust_available():
+                return ""
+        except Exception:
+            pass
+        return "Rust engine not built (bash engine/rust/build.sh)"
+
+    def _make_side_agent(self, level: int, backend: str):
+        from level_policy import clamp_level
+
+        lv = clamp_level(level)
+        if backend == "rust":
+            try:
+                from rust_agent import get_rust_agent, rust_available
+
+                if rust_available():
+                    return get_rust_agent(lv)
+            except Exception:
+                pass
+        return get_agent(lv)
+
     def _rebuild_agents(self):
-        self.agent_white = get_agent(self.ai_level_w)
-        self.agent_black = get_agent(self.ai_level_b)
+        from level_policy import clamp_level
+
+        self.ai_level_w = clamp_level(self.ai_level_w)
+        self.ai_level_b = clamp_level(self.ai_level_b)
+        if self.ai_backend_w == "rust" and self._rust_availability_note():
+            self.ai_backend_w = "python"
+        if self.ai_backend_b == "rust" and self._rust_availability_note():
+            self.ai_backend_b = "python"
+        self.agent_white = self._make_side_agent(self.ai_level_w, self.ai_backend_w)
+        self.agent_black = self._make_side_agent(self.ai_level_b, self.ai_backend_b)
 
     def _invalidate_ai_sessions(self) -> None:
         """Invalidate in-flight daemon searches (timeout, resign, menu, new game)."""
@@ -448,6 +543,12 @@ class ChessGUI:
         self.screen.blit(title, title.get_rect(center=(WIN_W // 2, 90)))
         sub = self.font_ui.render("Select Game Mode", True, C_TEXT_DIM)
         self.screen.blit(sub, sub.get_rect(center=(WIN_W // 2, 135)))
+        if getattr(self, "_level_restricted_note", ""):
+            note = self.font_small.render(self._level_restricted_note, True, C_TEXT_DIM)
+            self.screen.blit(note, note.get_rect(center=(WIN_W // 2, 158)))
+        if getattr(self, "_rust_backend_note", ""):
+            note = self.font_small.render(self._rust_backend_note, True, C_TEXT_DIM)
+            self.screen.blit(note, note.get_rect(center=(WIN_W // 2, 172)))
         # hint = self.font_small.render(
         #     "AI levels: L10 = full v4 … L9 strip book/exp/Syzygy … L8–L2 handicap … L1 random",
         #     True, C_TEXT_DIM,
@@ -468,12 +569,12 @@ class ChessGUI:
         y_lv = 450
         if self.mode in ('Human vs AI (White)', 'Human vs AI (Black)', 'AI vs AI'):
             if self.mode == 'Human vs AI (White)':
-                self._draw_level_selector(cx - cx_offset, y_lv, 'White AI preset', self.ai_level_w, 'w')
+                self._draw_level_selector(cx - cx_offset, y_lv, 'White AI preset', self.ai_level_w, 'w', self.ai_backend_w)
             if self.mode == 'Human vs AI (Black)':
-                self._draw_level_selector(cx - cx_offset, y_lv, 'Black AI preset', self.ai_level_b, 'b')
+                self._draw_level_selector(cx - cx_offset, y_lv, 'Black AI preset', self.ai_level_b, 'b', self.ai_backend_b)
             if self.mode == 'AI vs AI':
-                self._draw_level_selector(cx - cx_offset, y_lv, 'White AI preset', self.ai_level_w, 'w')
-                self._draw_level_selector(cx - cx_offset, y_lv + 28, 'Black AI preset', self.ai_level_b, 'b')
+                self._draw_level_selector(cx - cx_offset, y_lv, 'White AI preset', self.ai_level_w, 'w', self.ai_backend_w)
+                self._draw_level_selector(cx - cx_offset, y_lv + 28, 'Black AI preset', self.ai_level_b, 'b', self.ai_backend_b)
 
         y_tm = 520 if self.mode in ('Human vs AI (White)', 'Human vs AI (Black)', 'AI vs AI') else 440
         self._draw_clock_selector(cx - 220, y_tm, 'White clock', self.clock_w_min, 'cw')
@@ -503,8 +604,28 @@ class ChessGUI:
         else:
             self._clock_minus_bt, self._clock_plus_bt = minus, plus
 
-    def _draw_level_selector(self, x, y, label, current, side):
-        txt = self.font_small.render(label + f": {current}", True, C_TEXT)
+    def _step_ai_level(self, side: str, delta: int) -> None:
+        from level_policy import step_level
+
+        if side == "w":
+            self.ai_level_w = step_level(self.ai_level_w, delta)
+        else:
+            self.ai_level_b = step_level(self.ai_level_b, delta)
+
+    def _set_ai_backend(self, side: str, backend: str) -> None:
+        if backend == "rust" and self._rust_availability_note():
+            return
+        if side == "w":
+            self.ai_backend_w = backend
+        else:
+            self.ai_backend_b = backend
+
+    def _draw_level_selector(self, x, y, label, current, side, backend):
+        from level_policy import is_level_allowed
+
+        lock = not is_level_allowed(current)
+        suffix = " [NNUE]" if lock else ""
+        txt = self.font_small.render(label + f": {current}{suffix}", True, C_TEXT_DIM if lock else C_TEXT)
         self.screen.blit(txt, (x, y))
         bw, bh = 28, 26
         minus = pygame.Rect(x + 130, y - 2, bw, bh)
@@ -514,13 +635,35 @@ class ChessGUI:
             pygame.draw.rect(self.screen, col, r, border_radius=4)
             t = self.font_ui_b.render(lbl, True, C_TEXT)
             self.screen.blit(t, t.get_rect(center=r.center))
+        rust_ok = not bool(self._rust_availability_note())
+        py_rect = pygame.Rect(x + 198, y - 2, 34, bh)
+        rs_rect = pygame.Rect(x + 236, y - 2, 34, bh)
+        for r, lbl, active, enabled in (
+            (py_rect, "Py", backend == "python", True),
+            (rs_rect, "Rs", backend == "rust", rust_ok),
+        ):
+            if active:
+                col = (50, 160, 80)
+            elif enabled and r.collidepoint(pygame.mouse.get_pos()):
+                col = C_BUTTON_HOVER
+            elif enabled:
+                col = C_BUTTON
+            else:
+                col = (55, 55, 60)
+            pygame.draw.rect(self.screen, col, r, border_radius=4)
+            t = self.font_small.render(lbl, True, C_TEXT if enabled else C_TEXT_DIM)
+            self.screen.blit(t, t.get_rect(center=r.center))
         # Store rects for click handling
         if side == 'w':
             self._level_minus_w = minus
             self._level_plus_w  = plus
+            self._backend_py_w = py_rect
+            self._backend_rs_w = rs_rect
         else:
             self._level_minus_b = minus
             self._level_plus_b  = plus
+            self._backend_py_b = py_rect
+            self._backend_rs_b = rs_rect
 
     # ── Game events ───────────────────────────────────────────────────────────
     def _handle_menu_event(self, event):
@@ -528,13 +671,21 @@ class ChessGUI:
             pos = event.pos
             # Level buttons
             if hasattr(self, '_level_minus_w') and self._level_minus_w.collidepoint(pos):
-                self.ai_level_w = max(1, self.ai_level_w - 1)
+                self._step_ai_level("w", -1)
             elif hasattr(self, '_level_plus_w') and self._level_plus_w.collidepoint(pos):
-                self.ai_level_w = min(10, self.ai_level_w + 1)
+                self._step_ai_level("w", 1)
             if hasattr(self, '_level_minus_b') and self._level_minus_b.collidepoint(pos):
-                self.ai_level_b = max(1, self.ai_level_b - 1)
+                self._step_ai_level("b", -1)
             elif hasattr(self, '_level_plus_b') and self._level_plus_b.collidepoint(pos):
-                self.ai_level_b = min(10, self.ai_level_b + 1)
+                self._step_ai_level("b", 1)
+            if hasattr(self, '_backend_py_w') and self._backend_py_w.collidepoint(pos):
+                self._set_ai_backend("w", "python")
+            elif hasattr(self, '_backend_rs_w') and self._backend_rs_w.collidepoint(pos):
+                self._set_ai_backend("w", "rust")
+            if hasattr(self, '_backend_py_b') and self._backend_py_b.collidepoint(pos):
+                self._set_ai_backend("b", "python")
+            elif hasattr(self, '_backend_rs_b') and self._backend_rs_b.collidepoint(pos):
+                self._set_ai_backend("b", "rust")
             if hasattr(self, '_clock_minus_wt') and self._clock_minus_wt.collidepoint(pos):
                 self.clock_w_min = self._cycle_clock_preset(self.clock_w_min, -1)
             elif hasattr(self, '_clock_plus_wt') and self._clock_plus_wt.collidepoint(pos):
@@ -1194,7 +1345,7 @@ class ChessGUI:
             p = pt * (WHITE if pawn_color == WHITE else 1)
             # Build piece value for glyph lookup
             glyph_color = WHITE if self.state.turn == BLACK else BLACK  # turn already flipped
-            g = _GLYPH.get((pt, glyph_color), '?')
+            g = _glyph_for(pt, glyph_color)
             fg = C_WHITE_PIECE if glyph_color == WHITE else C_BLACK_PIECE
             outline = C_BLACK_PIECE if glyph_color == WHITE else C_WHITE_PIECE
             cx, cy = rect.centerx, rect.centery

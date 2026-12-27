@@ -3,13 +3,13 @@ main.py — Entry point for the Chess AI Assignment project.
 
 Usage:
   python main.py
-      Interactive menu: Play (GUI) | Lichess bot (no matchmaking) | Self-train
+      Interactive menu: Play (GUI) | Lichess bot
+  python main.py bot start | stop | status | logs | check | train
+      Lichess bot in the background: plays, trains itself, repeats daily (see bot/README.md)
   python main.py gui | play
       Launch the GUI
-  python main.py lichess | lichess-nomatch
-      Run lichess-bot with matchmaking disabled (challenges in only)
-  python main.py selftrain
-      Run the autonomous self-train pipeline (see ops/selftrain.py)
+  python main.py install [--all]
+      Download large assets from GitHub (see install.py)
   python main.py bench [level] [games]
   python main.py match [Lw] [Lb] [games]
 """
@@ -28,8 +28,8 @@ for _p in (_V5_ROOT, _ENGINE, _DATA):
 
 
 def load_v5_env() -> None:
-    """Load `selftrain.env` then `.env` if present (later files only fill missing keys)."""
-    for name in ("selftrain.env", ".env"):
+    """Load `.env` then `selftrain.env` if present (later files only fill missing keys)."""
+    for name in (".env", "selftrain.env"):
         p = os.path.join(_V5_ROOT, name)
         if not os.path.isfile(p):
             continue
@@ -47,6 +47,98 @@ def load_v5_env() -> None:
                     k, v = k.strip(), v.strip().strip("'").strip('"')
                     if k and k not in os.environ:
                         os.environ[k] = v
+
+
+def _asset_status():
+    from install import AssetStatus, apply_playable_env, asset_status
+
+    return asset_status, apply_playable_env, AssetStatus
+
+
+def _menu_warning(st, choice: int) -> str:
+    notes: list[str] = []
+    if choice in (1, 2):
+        if not st.nnue_ok:
+            try:
+                from engine.level_policy import restricted_levels_text
+
+                notes.append(restricted_levels_text())
+            except Exception:
+                notes.append("levels 3,4,7–10 locked (NNUE missing)")
+        if not st.syzygy_ok:
+            notes.append("Syzygy missing → no 3–5 piece TBs")
+        if not notes:
+            return ""
+        return "  [" + "; ".join(notes) + "]"
+    if choice == 3:
+        if not st.stockfish_ok:
+            return "  [Stockfish missing — required for self-train]"
+    return ""
+
+
+def _prompt_yes(prompt: str) -> bool:
+    try:
+        ans = input(prompt).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return ans in ("y", "yes")
+
+
+def _offer_install(components: set[str], label: str) -> bool:
+    if not _prompt_yes(f"  Download {label} from GitHub now? [y/N]: "):
+        return False
+    from install import run_install
+
+    print()
+    rc = run_install(components)
+    print()
+    return rc == 0
+
+
+def _prepare_play_mode(st) -> object:
+    """Options 1–2: optional NNUE/Syzygy install; always leave engine playable."""
+    asset_status, apply_playable_env, _ = _asset_status()
+    refreshed = st
+    if not st.nnue_ok:
+        print(
+            "\nStockfish NNUE (~110 MB) is not installed — "
+            "levels 3, 4, 7, 8, 9, and 10 are unavailable (use levels 1, 2, 5, or 6)."
+        )
+        if _offer_install({"nnue", "bridge"}, "NNUE + bridge"):
+            refreshed = asset_status()
+    if not refreshed.nnue_ok:
+        print(
+            "Continuing without Stockfish NNUE — levels 1, 2, 5, 6 only "
+            "(levels 3, 4, 7, 8, 9, 10 are locked)."
+        )
+    if not refreshed.syzygy_ok:
+        print("\nSyzygy 3–4–5 tablebases (~1 GB) are not installed — endgames use search only.")
+        if _prompt_yes("  Download Syzygy tablebases now? [y/N]: "):
+            from install import run_install
+
+            print()
+            run_install({"syzygy"})
+            print()
+            refreshed = asset_status()
+    apply_playable_env(refreshed)
+    return refreshed
+
+
+def _print_menu(st) -> None:
+    print(
+        "1) Play (local GUI)"
+        + _menu_warning(st, 1)
+        + "\n2) Start the Lichess bot in the background (plays and trains itself)"
+        + "\n3) Lichess bot status"
+        + "\n4) Stop the Lichess bot"
+        + "\n"
+    )
+    if not st.nnue_ok or not st.syzygy_ok or not st.stockfish_ok:
+        print(
+            "Tip: run `python main.py install` to fetch assets from "
+            "https://github.com/Qm1719/chess-bot\n"
+        )
 
 
 def run_gui() -> None:
@@ -85,95 +177,26 @@ def run_match(level_w: int, level_b: int, games: int = 10) -> None:
     print(f"\nWhite wins: {wins_w}  |  Black wins: {wins_b}  |  Draws: {draws}")
 
 
-def _env_pp_prepend_v5(env: dict[str, str]) -> dict[str, str]:
-    e = dict(env)
-    pp = e.get("PYTHONPATH", "")
-    e["PYTHONPATH"] = _V5_ROOT + (os.pathsep + pp if pp else "")
-    tok = (
-        (e.get("LICHESS_TOKEN") or "").strip()
-        or (e.get("LICHESS_BOT_TOKEN") or "").strip()
-        or (e.get("LICHESS_API_TOKEN") or "").strip()
-    )
-    if tok:
-        e["LICHESS_TOKEN"] = tok
-        e["LICHESS_BOT_TOKEN"] = tok
-    return e
-
-
-def run_lichess_bot_no_matchmaking() -> int:
-    """Run lichess-bot with `matchmaking.allow_matchmaking: false` (no outgoing seeks)."""
-    try:
-        import yaml  # type: ignore
-    except Exception:
-        print("PyYAML is required. Install: pip install pyyaml", file=sys.stderr)
-        return 2
-
-    load_v5_env()
-    lichess_dir = os.path.join(_V5_ROOT, "lichess-bot")
-    cfg_path = os.path.join(lichess_dir, "config.yml")
-    if not os.path.isfile(cfg_path):
-        print(f"Missing {cfg_path}", file=sys.stderr)
-        return 2
-
-    with open(cfg_path, encoding="utf-8") as f:
-        data = yaml.safe_load(f)
-    if not isinstance(data, dict):
-        print("config.yml: expected mapping", file=sys.stderr)
-        return 2
-    data.setdefault("matchmaking", {})["allow_matchmaking"] = False
-
-    import tempfile
-
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        suffix=".yml",
-        delete=False,
-        encoding="utf-8",
-    ) as tmp:
-        yaml.safe_dump(data, tmp, sort_keys=False, allow_unicode=True)
-        tmp_path = tmp.name
-
-    import subprocess
-
-    env = _env_pp_prepend_v5(os.environ)
-    try:
-        p = subprocess.run(
-            [sys.executable, "-u", "lichess-bot.py", "--config", tmp_path],
-            cwd=lichess_dir,
-            env=env,
-        )
-        return int(p.returncode)
-    except OSError as e:
-        print(f"Failed to start lichess-bot: {e}", file=sys.stderr)
-        return 1
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-
-
-def run_selftrain() -> int:
-    load_v5_env()
-    from ops.selftrain import main as selftrain_main
-
-    return int(selftrain_main())
-
-
 def _interactive_menu() -> None:
     load_v5_env()
-    print(
-        "1) Play (local GUI)\n"
-        "2) Lichess bot — listen only (no matchmaking; incoming challenges / games OK)\n"
-        "3) Self-train — run bot + pull Lichess analysis → experience book (see ops/selftrain.py)\n"
-    )
-    c = input("Choice [1-3] (q=quit): ").strip().lower()
+    asset_status, apply_playable_env, _ = _asset_status()
+    st = asset_status()
+    apply_playable_env(st)
+
+    _print_menu(st)
+    try:
+        c = input("Choice [1-4] (q=quit): ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+
     if c in ("1", "p", "play", "gui"):
+        _prepare_play_mode(st)
         run_gui()
-    elif c in ("2", "l", "lichess", "bot"):
-        raise SystemExit(run_lichess_bot_no_matchmaking())
-    elif c in ("3", "s", "selftrain", "train"):
-        raise SystemExit(run_selftrain())
+    elif c in ("2", "3", "4"):
+        from bot.service import main as bot_main
+
+        raise SystemExit(bot_main([{"2": "start", "3": "status", "4": "stop"}[c]]))
     elif c in ("q", "quit", ""):
         return
     else:
@@ -185,17 +208,30 @@ if __name__ == "__main__":
     args = [a.lower() for a in sys.argv[1:]]
     if not args or args[0] in ("menu", "i", "interactive"):
         _interactive_menu()
+    elif args[0] == "bot":
+        from bot.service import main as bot_main
+
+        raise SystemExit(bot_main(sys.argv[2:]))
+    elif args[0] == "install":
+        from install import main as install_main
+
+        raise SystemExit(install_main(sys.argv[2:]))
     elif args[0] in ("gui", "play", "1"):
+        load_v5_env()
+        asset_status, apply_playable_env, _ = _asset_status()
+        _prepare_play_mode(asset_status())
         run_gui()
-    elif args[0] in ("lichess", "lichess-nomatch", "bot", "2"):
-        raise SystemExit(run_lichess_bot_no_matchmaking())
-    elif args[0] in ("selftrain", "train", "3"):
-        raise SystemExit(run_selftrain())
     elif args[0] == "bench":
+        load_v5_env()
+        asset_status, apply_playable_env, _ = _asset_status()
+        apply_playable_env(asset_status())
         level = int(args[1]) if len(args) > 1 else 5
         games = int(args[2]) if len(args) > 2 else 10
         run_benchmark(level, games)
     elif args[0] == "match":
+        load_v5_env()
+        asset_status, apply_playable_env, _ = _asset_status()
+        apply_playable_env(asset_status())
         lw = int(args[1]) if len(args) > 1 else 3
         lb = int(args[2]) if len(args) > 2 else 7
         g = int(args[3]) if len(args) > 3 else 10

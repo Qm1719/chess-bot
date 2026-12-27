@@ -69,8 +69,10 @@ python tools/merge_experience_books.py <src.sqlite3> <dst.sqlite3>
 ### 6.2) Self-add lines to experience book
 
 ```bash
-python ../engine/experience_book.py add --fen "2r2rk1/1p1b1p1p/2p1p1pQ/qp2P2P/1b1P4/1R1B1N2/5PP1/4R1K1 w - - 4 25" --move f3g5 --depth 18
+python engine/experience_book.py add --fen "2r2rk1/1p1b1p1p/2p1p1pQ/qp2P2P/1b1P4/1R1B1N2/5PP1/4R1K1 w - - 4 25" --move f3g5 --depth 18
 ```
+
+The move can be UCI (`f3g5`) or SAN (`Ng5`). Illegal moves are rejected. Use `get`, `remove` (both take `--fen`) or `list` to look up, undo or browse entries.
 
 ## 7) Tournament-derived training
 

@@ -151,7 +151,6 @@ def probe_bestmove(fen: str) -> Optional[str]:
     board = chess.Board(fen)
     if board.castling_rights:
         return None
-    pawnless = not any(p.piece_type == chess.PAWN for p in board.piece_map().values())
     n = len(board.piece_map())
     if n > max_syzygy_pieces():
         return None
@@ -177,10 +176,10 @@ def probe_bestmove(fen: str) -> Optional[str]:
             finally:
                 board.pop()
 
-            # Prioritize WDL. In pawnless endings, also use DTZ to guide mating/conversion
-            # (there are no "zeroing moves" except mate, so DTZ provides the needed gradient).
+            # Prioritize WDL. In decisive endings, also use DTZ to guide mating/conversion
+            # (DTZ distinguishes among equal-WDL wins, e.g. RK vs KP conversion vs aimless checks).
             w = int(wdl_cur)
-            if pawnless and w != 0:
+            if w != 0:
                 d = int(dtz_cur)
                 dtz_key = (-d) if w > 0 else d
             else:
@@ -190,7 +189,7 @@ def probe_bestmove(fen: str) -> Optional[str]:
                 best_dtz_key = dtz_key
                 best = mv
             elif best is not None and w == best_wdl:
-                if pawnless and best_dtz_key is not None and dtz_key != best_dtz_key:
+                if w != 0 and best_dtz_key is not None and dtz_key != best_dtz_key:
                     if dtz_key > best_dtz_key:
                         best_dtz_key = dtz_key
                         best = mv
@@ -209,9 +208,8 @@ def probe_bestmoves(fen: str) -> Optional[list[str]]:
 
     Policy:
       - Always prioritize WDL.
-      - If the position is pawnless (no pawns on the board) and WDL is decisive,
-        also use DTZ as a tiebreak. This avoids "winning but aimless" checking loops
-        in KQK / KRK etc where DTZ provides the needed conversion gradient.
+      - If WDL is decisive, also use DTZ as a tiebreak. This avoids "winning but aimless"
+        checking loops in KQK / KRK / RK vs KP etc where DTZ provides the conversion gradient.
 
     This is intentionally *less opinionated* than probe_bestmove(): if multiple moves
     are equally best by tablebase criteria, we return them all so the engine can pick
@@ -225,7 +223,6 @@ def probe_bestmoves(fen: str) -> Optional[list[str]]:
     board = chess.Board(fen)
     if board.castling_rights:
         return None
-    pawnless = not any(p.piece_type == chess.PAWN for p in board.piece_map().values())
     n = len(board.piece_map())
     if n > max_syzygy_pieces():
         return None
@@ -250,7 +247,7 @@ def probe_bestmoves(fen: str) -> Optional[list[str]]:
                 board.pop()
 
             w = int(wdl_cur)
-            if pawnless and w != 0:
+            if w != 0:
                 d = int(dtz_cur)
                 dtz_key = (-d) if w > 0 else d
             else:
@@ -260,7 +257,7 @@ def probe_bestmoves(fen: str) -> Optional[list[str]]:
                 best_dtz_key = dtz_key
                 best_moves = [mv]
             elif w == best_wdl:
-                if pawnless and best_dtz_key is not None and dtz_key != best_dtz_key:
+                if w != 0 and best_dtz_key is not None and dtz_key != best_dtz_key:
                     if dtz_key > best_dtz_key:
                         best_dtz_key = dtz_key
                         best_moves = [mv]
@@ -293,7 +290,6 @@ def probe_info(fen: str) -> Optional[dict[str, object]]:
     board = chess.Board(fen)
     if board.castling_rights:
         return None
-    pawnless = not any(p.piece_type == chess.PAWN for p in board.piece_map().values())
     n = len(board.piece_map())
     if n > max_syzygy_pieces():
         return None
@@ -324,7 +320,7 @@ def probe_info(fen: str) -> Optional[dict[str, object]]:
                 board.pop()
 
             w = int(wdl_cur)
-            if pawnless and w != 0:
+            if w != 0:
                 d = int(dtz_cur)
                 dtz_key = (-d) if w > 0 else d
             else:
@@ -335,7 +331,7 @@ def probe_info(fen: str) -> Optional[dict[str, object]]:
                 best_dtz = int(dtz_cur)
                 best_dtz_key = dtz_key
             elif best is not None and w == best_wdl:
-                if pawnless and best_dtz_key is not None and dtz_key != best_dtz_key:
+                if w != 0 and best_dtz_key is not None and dtz_key != best_dtz_key:
                     if dtz_key > best_dtz_key:
                         best = mv
                         best_wdl = w
@@ -366,7 +362,7 @@ def probe_move_list(fen: str) -> Optional[list[dict[str, object]]]:
       - wdl: WDL for side-to-move after making this move (-2..2)
       - dtz: DTZ for side-to-move after making this move (signed; 0 if unavailable)
 
-    Sorted best-to-worst prioritizing WDL. In pawnless decisive endings, DTZ is used as
+    Sorted best-to-worst prioritizing WDL. In decisive endings, DTZ is used as
     a secondary key; otherwise DTZ is ignored. Finally a practical tiebreak.
     """
     if chess is None:
@@ -377,7 +373,6 @@ def probe_move_list(fen: str) -> Optional[list[dict[str, object]]]:
     board = chess.Board(fen)
     if board.castling_rights:
         return None
-    pawnless = not any(p.piece_type == chess.PAWN for p in board.piece_map().values())
     n = len(board.piece_map())
     if n > max_syzygy_pieces():
         return None
@@ -404,11 +399,11 @@ def probe_move_list(fen: str) -> Optional[list[dict[str, object]]]:
         uci = str(d.get("uci") or "")
         wdl_cur = int(d.get("wdl") or 0)
         dtz_cur = int(d.get("dtz") or 0)
-        if pawnless and wdl_cur != 0:
+        if wdl_cur != 0:
             dtz_key = (-dtz_cur) if wdl_cur > 0 else dtz_cur
         else:
             dtz_key = 0
-        # Higher WDL is better; then DTZ (pawnless decisive only); then tiebreak uses the move itself.
+        # Higher WDL is better; then DTZ (decisive only); then tiebreak uses the move itself.
         # We compute the tiebreak tuple using the root board.
         mv = chess.Move.from_uci(uci) if uci else None
         tbk = (99, 0, uci) if mv is None else _tiebreak_tuple(board, mv)

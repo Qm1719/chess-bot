@@ -19,3 +19,8 @@ selftrain.env
 
 # Lichess bot runtime
 lichess-bot/lichess_bot_auto_logs/
+
+# Build output and bot runtime data
+/rustchess/
+/data/bot/
+/engine/stockfish/stockfish-native

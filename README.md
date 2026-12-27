@@ -8,6 +8,25 @@ It features a GUI for local play, and a Lichess integration so you can try the b
 - **Bot profile**: `https://lichess.org/@/nmai252withnnue`
 - **Play it**: open the profile → Challenge (no login needed; due to limitations of my VPS, it can only play 1 match at a time).
 
+## This branch: the Rust version
+
+The submitted Python version is on the `master` branch. This branch is the next phase, tuning and
+speed: the Python search was too slow to look far ahead, so the engine was rewritten in Rust. Work is
+still in progress, mainly on the search and on endgames.
+
+| Part | Language | Where |
+|---|---|---|
+| Current engine: move choice, search, opening and experience books | Rust | `engine/rust/` |
+| Lichess bot: plays, reconnects, trains itself every day | Python | `bot/` |
+| Local interface, and the original engine | Python | `engine/gui.py`, `engine/agents_v4.py` |
+| Position scoring: Stockfish's neural network, and Stockfish itself for self-training | C++ (by the [Stockfish](https://github.com/official-stockfish/Stockfish) team, GPLv3) | `engine/sf_nnue_bridge/`, `engine/stockfish/` |
+
+To run it: `bash engine/rust/build.sh`, put your token in `.env` (see `.env.example`), then
+`python3 main.py bot start`. Full guide: [bot/README.md](bot/README.md).
+
+The rest of this page describes the original Python version. On this branch the `lichess-bot/` folder,
+`python main.py lichess` and `python main.py selftrain` are gone; `python3 main.py bot` replaces them.
+
 ## Code structure
 
 - **Main engine**: `engine/agents_v4.py` (levels 1–10)
