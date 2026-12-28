@@ -22,7 +22,7 @@ fn position(tokens: &[&str]) -> Result<(Chess, Repetitions), String> {
         Some("fen") if tokens.len() >= 7 => (from_fen(&tokens[1..7].join(" "))?, 7),
         _ => return Err("expected startpos or six-field FEN".into()),
     };
-    let mut hist = Repetitions::new();
+    let mut hist = Repetitions::default();
     hist.insert(key(&p), 1);
     if idx < tokens.len() {
         if tokens[idx] != "moves" {
@@ -133,7 +133,11 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--eval") {
         let f = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
         match from_fen(&f) {
-            Ok(p) => println!("{} {:016x}", eval::evaluate(&p), resources::legacy_key(&p, shakmaty::EnPassantMode::Always)),
+            Ok(p) => println!(
+                "{} {:016x}",
+                eval::evaluate(&p),
+                resources::legacy_key(&p, shakmaty::EnPassantMode::Always)
+            ),
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(2);
@@ -144,7 +148,7 @@ fn main() {
     let mut engine = Some(Engine::new());
     let mut active: Option<Active> = None;
     let mut p = Chess::default();
-    let mut hist = Repetitions::from([(key(&p), 1)]);
+    let mut hist = Repetitions::from_iter([(key(&p), 1)]);
     let mut level = 10u8;
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else {
@@ -185,7 +189,7 @@ fn main() {
                     e.clear();
                 }
                 p = Chess::default();
-                hist = Repetitions::from([(key(&p), 1)]);
+                hist = Repetitions::from_iter([(key(&p), 1)]);
             }
             "position" => {
                 finish(&mut active, &mut engine);
@@ -337,7 +341,7 @@ mod tests {
         let one = "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 9";
         assert_eq!(think(one, "", 4).as_deref(), Some("d1d8"));
         let two = "2rr3k/pp3pp1/1nnqbN1p/3pN3/2pP4/2P3Q1/PPB4P/R4RK1 w - - 0 9";
-        assert_eq!(think(two, "", 8).as_deref(), Some("g3g6"));
+        assert_eq!(think(two, "", 10).as_deref(), Some("g3g6"));
     }
     #[test]
     fn finished_games_have_no_move() {

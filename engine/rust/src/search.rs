@@ -18,7 +18,27 @@ use std::{
 const INF: i32 = 1_000_000;
 const MATE: i32 = 100_000;
 const MAXPLY: usize = 64;
-pub type Repetitions = HashMap<u64, u16>;
+/// Zobrist keys are already random, so they need no further hashing.
+#[derive(Default, Clone, Copy)]
+pub struct KeyHasher(u64);
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only u64 keys")
+    }
+    fn write_u64(&mut self, k: u64) {
+        self.0 = k;
+    }
+}
+pub type Repetitions = HashMap<u64, u16, std::hash::BuildHasherDefault<KeyHasher>>;
+/// Index for "no previous move" in the follow-up history.
+const NO_PT: usize = 768;
+fn piece_to(p: &Chess, m: Move) -> usize {
+    let side = if p.turn().is_white() { 0 } else { 6 };
+    (side + crate::eval::idx(m.role())) * 64 + u32::from(m.to()) as usize
+}
 pub fn key(p: &Chess) -> u64 {
     p.zobrist_hash::<Zobrist64>(EnPassantMode::Legal).0
 }
@@ -241,6 +261,7 @@ struct Entry {
     eval: i32,
     flag: Flag,
     best: Option<Move>,
+    age: u8,
 }
 const NO_EVAL: i32 = i32::MIN;
 const TB_WIN: i32 = 20_000;
@@ -285,12 +306,21 @@ pub struct Engine {
     pub resources: Resources,
     tt: Vec<Option<Entry>>,
     lmr: Vec<i32>,
+    /// Counts searches, so results from older moves are replaced first.
+    age: u8,
+    /// How well quiet moves worked: by squares, and as a follow-up to an earlier
+    /// move. Kept between the moves of one game.
+    history: Box<[[[i32; 64]; 64]; 2]>,
+    cont: Vec<i16>,
 }
 impl Engine {
     pub fn new() -> Self {
         Self {
             resources: Resources::new(),
-            tt: vec![None; 1 << 20],
+            tt: vec![None; 1 << 21],
+            age: 0,
+            history: Box::new([[[0; 64]; 64]; 2]),
+            cont: vec![0; 769 * 768],
             lmr: (0..64 * 64)
                 .map(|i| {
                     let (d, n) = ((i / 64).max(1) as f64, (i % 64).max(1) as f64);
@@ -301,6 +331,11 @@ impl Engine {
     }
     pub fn clear(&mut self) {
         self.tt.fill(None);
+        self.forget();
+    }
+    fn forget(&mut self) {
+        self.history = Box::new([[[0; 64]; 64]; 2]);
+        self.cont.fill(0);
     }
     pub fn search(
         &mut self,
@@ -402,8 +437,17 @@ impl Engine {
         // Copies of a position that are already on the board before the search.
         let mut played = rep.clone();
         rep_dec(&mut played, key(p));
+        self.age = self.age.wrapping_add(1);
+        self.history
+            .iter_mut()
+            .flatten()
+            .flatten()
+            .for_each(|h| *h /= 2);
         let mut s = Search {
             engine: self,
+            iteration: 0,
+            moved: [NO_PT; MAXPLY + 1],
+            excluded: [None; MAXPLY + 1],
             rep,
             played,
             ctl,
@@ -417,7 +461,6 @@ impl Engine {
             contempt_cap: env_int("V4_DRAW_CONTEMPT_CAP", 50).max(0),
             contempt_div: env_int("V4_DRAW_CONTEMPT_DIV", 20).max(1),
             killers: [[None; 2]; MAXPLY + 1],
-            history: Box::new([[[0; 64]; 64]; 2]),
             evals: [NO_EVAL; MAXPLY + 1],
             partial: None,
         };
@@ -445,24 +488,50 @@ impl Engine {
             if s.timed_out() {
                 break;
             }
+            s.iteration = d;
             let result = if second {
                 s.root_exact(p, &moves, d)
             } else {
-                let mut window = 50;
+                let asp = d >= 5;
+                let mut window = if asp { 18 } else { 50 };
+                let (mut lo, mut hi) = (previous - window, previous + window);
                 loop {
                     let a = if d == 1 {
                         -INF
                     } else {
-                        (previous - window).max(-INF)
+                        if asp {
+                            lo.max(-INF)
+                        } else {
+                            (previous - window).max(-INF)
+                        }
                     };
                     let b = if d == 1 {
                         INF
                     } else {
-                        (previous + window).min(INF)
+                        if asp {
+                            hi.min(INF)
+                        } else {
+                            (previous + window).min(INF)
+                        }
                     };
                     match s.root(p, &moves, d, a, b, chosen) {
                         Ok((sc, _m)) if (sc <= a && a > -INF) || (sc >= b && b < INF) => {
-                            window = (window * 4).min(INF * 2);
+                            if asp {
+                                window *= 3;
+                                if sc <= a {
+                                    hi = (a + b) / 2;
+                                    lo = sc - window;
+                                } else {
+                                    hi = sc + window;
+                                    chosen = _m;
+                                }
+                                if window > 1500 {
+                                    lo = -INF;
+                                    hi = INF;
+                                }
+                            } else {
+                                window = (window * 4).min(INF * 2);
+                            }
                             continue;
                         }
                         Ok((sc, m)) => break Ok((sc, m)),
@@ -537,7 +606,9 @@ struct Search<'a> {
     contempt_cap: i32,
     contempt_div: i32,
     killers: [[Option<Move>; 2]; MAXPLY + 1],
-    history: Box<[[[i32; 64]; 64]; 2]>,
+    iteration: i32,
+    moved: [usize; MAXPLY + 1],
+    excluded: [Option<Move>; MAXPLY + 1],
     evals: [i32; MAXPLY + 1],
     partial: Option<Move>,
 }
@@ -623,24 +694,58 @@ impl Search<'_> {
         k ^ clock.wrapping_mul(0x9e3779b97f4a7c15) ^ opening.wrapping_mul(0xa0761d6478bd642f)
     }
     fn tt_get(&self, k: u64) -> Option<Entry> {
-        self.engine.tt[k as usize & (self.engine.tt.len() - 1)].filter(|e| e.key == k)
+        let t = &self.engine.tt;
+        let i = k as usize & (t.len() - 1) & !3;
+        t[i..i + 4].iter().flatten().find(|e| e.key == k).copied()
     }
-    fn tt_put(&mut self, e: Entry) {
-        let i = e.key as usize & (self.engine.tt.len() - 1);
+    fn tt_put(&mut self, mut e: Entry) {
+        let age = self.engine.age;
+        e.age = age;
+        let base = e.key as usize & (self.engine.tt.len() - 1) & !3;
+        let t = &self.engine.tt[base..base + 4];
+        // Same position, else the slot worth least: shallow or from an older move.
+        let slot = t
+            .iter()
+            .position(|o| o.is_some_and(|o| o.key == e.key))
+            .or_else(|| {
+                (0..4).min_by_key(|&j| {
+                    t[j].map_or(i32::MIN, |o| o.depth - 6 * age.wrapping_sub(o.age) as i32)
+                })
+            })
+            .unwrap_or(0);
+        let i = base + slot;
         if self.engine.tt[i].is_none_or(|old| {
             old.key != e.key || matches!(e.flag, Flag::Exact) || e.depth + 2 >= old.depth
         }) {
             self.engine.tt[i] = Some(e);
         }
     }
-    fn quiet_history(&self, p: &Chess, m: Move) -> i32 {
-        let (f, t) = squares(m);
-        self.history[p.turn().is_white() as usize][f][t]
+    fn cont_index(&self, p: &Chess, m: Move, ply: usize, back: usize) -> Option<usize> {
+        if ply < back {
+            return None;
+        }
+        Some(self.moved[ply - back] * 768 + piece_to(p, m))
     }
-    fn learn(&mut self, p: &Chess, m: Move, bonus: i32) {
+    fn quiet_history(&self, p: &Chess, m: Move, ply: usize) -> i32 {
         let (f, t) = squares(m);
-        let h = &mut self.history[p.turn().is_white() as usize][f][t];
+        let mut h = self.engine.history[p.turn().is_white() as usize][f][t];
+        for back in [1, 2] {
+            if let Some(i) = self.cont_index(p, m, ply, back) {
+                h += self.engine.cont[i] as i32;
+            }
+        }
+        h
+    }
+    fn learn(&mut self, p: &Chess, m: Move, bonus: i32, ply: usize) {
+        let (f, t) = squares(m);
+        let h = &mut self.engine.history[p.turn().is_white() as usize][f][t];
         *h += bonus - *h * bonus.abs() / 16_384;
+        for back in [1, 2] {
+            if let Some(i) = self.cont_index(p, m, ply, back) {
+                let h = &mut self.engine.cont[i];
+                *h += (bonus - *h as i32 * bonus.abs() / 16_384) as i16;
+            }
+        }
     }
     fn order(
         &self,
@@ -666,7 +771,11 @@ impl Search<'_> {
                 } else {
                     let storm = pawn_storm(p, m, depth);
                     let defl = deflection(p, m, depth);
-                    let offer = if depth >= 3 { trade_offer(p, m, bal) } else { 0 };
+                    let offer = if depth >= 3 {
+                        trade_offer(p, m, bal)
+                    } else {
+                        0
+                    };
                     if defl > 0 {
                         4_900_000 + defl.min(95_000)
                     } else if storm > 0 {
@@ -678,7 +787,7 @@ impl Search<'_> {
                     } else if self.killers[ply][1] == Some(m) {
                         3_900_000
                     } else {
-                        self.quiet_history(p, m)
+                        self.quiet_history(p, m, ply)
                     }
                 };
                 (v, m)
@@ -706,22 +815,33 @@ impl Search<'_> {
                 return Err(());
             }
             let (q, k) = self.make(p, m);
+            self.moved[0] = piece_to(p, m);
             let nd = (depth - 1 + (q.is_check() && depth > 1) as i32).max(0);
             let res = if i == 0 {
-                self.ab(&q, nd, -b, -a, 1, true, 4, true).map(|x| -x)
+                self.ab(&q, k, nd, -b, -a, 1, true, false, 4, true)
+                    .map(|x| -x)
             } else {
                 let quiet = !m.is_capture() && m.promotion().is_none() && !q.is_check();
-                let red = if depth >= 4 && i >= 6 && quiet { 1 } else { 0 };
+                let red = if depth >= 3 && i >= 3 && quiet && !p.is_check() {
+                    (self.engine.lmr[(depth.min(63) as usize) * 64 + i.min(63)] - 1)
+                        .clamp(0, nd - 1)
+                } else if depth >= 4 && i >= 6 && quiet {
+                    1
+                } else {
+                    0
+                };
                 let mut v = self
-                    .ab(&q, nd - red, -a - 1, -a, 1, false, 4, true)
+                    .ab(&q, k, nd - red, -a - 1, -a, 1, false, true, 4, true)
                     .map(|x| -x);
                 if red > 0 && matches!(v, Ok(v) if v > a) {
-                    v = self.ab(&q, nd, -a - 1, -a, 1, false, 4, true).map(|x| -x);
+                    v = self
+                        .ab(&q, k, nd, -a - 1, -a, 1, false, true, 4, true)
+                        .map(|x| -x);
                 }
                 match v {
-                    Ok(v) if v > a && v < b => {
-                        self.ab(&q, nd, -b, -a, 1, true, 4, true).map(|x| -x)
-                    }
+                    Ok(v) if v > a && v < b => self
+                        .ab(&q, k, nd, -b, -a, 1, true, false, 4, true)
+                        .map(|x| -x),
                     _ => v,
                 }
             };
@@ -748,7 +868,7 @@ impl Search<'_> {
                 return Err(());
             }
             let (q, k) = self.make(p, m);
-            let result = self.ab(&q, depth - 1, -INF, INF, 1, true, 4, true);
+            let result = self.ab(&q, k, depth - 1, -INF, INF, 1, true, false, 4, true);
             self.unmake(k);
             scores.push((-result?, m));
         }
@@ -759,19 +879,20 @@ impl Search<'_> {
     fn ab(
         &mut self,
         p: &Chess,
+        k: u64,
         mut d: i32,
         mut a: i32,
         mut b: i32,
         ply: usize,
         pv: bool,
+        cut: bool,
         extensions: u8,
         null_ok: bool,
     ) -> Result<i32, ()> {
         if d <= 0 {
-            return self.qs(p, a, b, ply);
+            return self.qs(p, k, a, b, ply);
         }
         self.visit()?;
-        let k = key(p);
         if self.is_draw(p, k) {
             return Ok(self.draw_score(p));
         }
@@ -785,11 +906,12 @@ impl Search<'_> {
             return Ok(a);
         }
         let check = p.is_check();
+        let skip = self.excluded[ply];
         // Path-dependent draw results should not become unconditional TT hits.
         let first_visit = count(&self.rep, k) <= 1;
         let tk = self.tt_key(p, k);
         let e = self.tt_get(tk);
-        if let Some(e) = e.filter(|e| first_visit && !pv && e.depth >= d) {
+        if let Some(e) = e.filter(|e| first_visit && !pv && skip.is_none() && e.depth >= d) {
             let v = decode_score(e.score, ply);
             if matches!(e.flag, Flag::Exact)
                 || (matches!(e.flag, Flag::Lower) && v >= b)
@@ -816,16 +938,31 @@ impl Search<'_> {
         };
         self.evals[ply] = stand;
         let improving = !check && ply >= 2 && stand > self.evals[ply - 2];
-        let calm = !pv && !check && b.abs() < TB_WIN - 1000;
+        let calm = !pv && !check && skip.is_none() && b.abs() < TB_WIN - 1000;
         if calm && d <= 7 && stand - 75 * (d - improving as i32) >= b {
             return Ok(stand);
         }
         if calm && null_ok && d >= 3 && stand >= b && has_pieces(p) {
             if let Ok(q) = p.clone().swap_turn() {
                 if !self.in_line || self.engine.resources.line_push_null() {
-                    let r = 3 + d / 4;
+                    let r = 4 + d / 4 + ((stand - b) / 200).min(3);
+                    // Leave a real ply, or a quiet mate threat goes unseen.
+                    let r = if d >= 6 { r.min(d - 2) } else { r };
+                    self.moved[ply] = NO_PT;
+                    let qk = key(&q);
                     let v = self
-                        .ab(&q, d - 1 - r, -b, -b + 1, ply + 1, false, extensions, false)
+                        .ab(
+                            &q,
+                            qk,
+                            d - 1 - r,
+                            -b,
+                            -b + 1,
+                            ply + 1,
+                            false,
+                            !cut,
+                            extensions,
+                            false,
+                        )
                         .map(|v| -v);
                     if self.in_line {
                         self.engine.resources.line_pop();
@@ -837,19 +974,62 @@ impl Search<'_> {
                 }
             }
         }
-        if e.is_none() && d >= 4 {
+        let tt_move = e.and_then(|x| x.best);
+        if d >= 4 && skip.is_none() && tt_move.is_none() {
             d -= 1;
         }
         let legal = p.legal_moves();
         if legal.is_empty() {
             return Ok(if check { -MATE + ply as i32 } else { 0 });
         }
-        let moves = self.order(p, legal, d, ply, e.and_then(|x| x.best));
+        // Is the cached move the only good one? Then it deserves a deeper look.
+        let mut single = 0;
+        if let (Some(e), Some(m)) = (e, tt_move) {
+            if d >= 7
+                && skip.is_none()
+                && first_visit
+                && e.depth >= d - 3
+                && !matches!(e.flag, Flag::Upper)
+                && e.score.abs() < TB_WIN - 1000
+                && ply < 2 * self.iteration as usize
+                && legal.contains(&m)
+            {
+                let sb = e.score - 2 * d;
+                self.excluded[ply] = Some(m);
+                let v = self.ab(
+                    p,
+                    k,
+                    (d - 1) / 2,
+                    sb - 1,
+                    sb,
+                    ply,
+                    false,
+                    cut,
+                    extensions,
+                    false,
+                );
+                self.excluded[ply] = None;
+                let v = v?;
+                self.evals[ply] = stand;
+                if v < sb {
+                    single = 1 + (!pv && v < sb - 20 && extensions > 0) as i32;
+                } else if sb >= b && !pv {
+                    return Ok(sb);
+                } else if e.score >= b {
+                    single = -1;
+                }
+            }
+        }
+        let moves = self.order(p, legal, d, ply, tt_move);
         let orig = a;
         let mut best = -INF;
         let mut bm = None;
         let mut quiets: Vec<Move> = Vec::new();
-        for (i, (_, m)) in moves.into_iter().enumerate() {
+        let mut i = 0;
+        for (_, m) in moves {
+            if Some(m) == skip {
+                continue;
+            }
             let quiet = !m.is_capture() && m.promotion().is_none();
             if best > -TB_WIN + 1000 && !check && !pv {
                 if quiet {
@@ -858,45 +1038,77 @@ impl Search<'_> {
                     {
                         // Late or hopeless quiet moves matter only when they give check.
                         if !child(p, m).is_check() {
+                            i += 1;
                             continue;
                         }
                     }
                 } else if d <= 5 && i > 0 && see(p, m) < -90 * d {
+                    i += 1;
                     continue;
                 }
             }
-            let (q, k) = self.make(p, m);
+            let hist = if quiet {
+                self.quiet_history(p, m, ply)
+            } else {
+                0
+            };
+            let (q, qk) = self.make(p, m);
+            self.moved[ply] = piece_to(p, m);
             let gives = q.is_check();
-            let ext = (extensions > 0 && gives) as i32;
+            let mut ext = (extensions > 0 && gives) as i32;
+            let mut spent = ext;
+            if single != 0 && Some(m) == tt_move {
+                spent = (ext > 0 || single > 1) as i32;
+                ext = if single < 0 { ext - 1 } else { single.max(ext) };
+            }
             let nd = d - 1 + ext;
-            let ex = extensions - ext as u8;
+            let ex = extensions - spent as u8;
             let result = if i == 0 {
-                self.ab(&q, nd, -b, -a, ply + 1, pv, ex, true).map(|v| -v)
+                self.ab(&q, qk, nd, -b, -a, ply + 1, pv, !pv && !cut, ex, true)
+                    .map(|v| -v)
             } else {
                 let mut red = 0;
-                if d >= 3 && i >= 2 && quiet && !check && !gives {
+                if d >= 3 && i >= 1 + pv as usize && !check {
                     red = self.engine.lmr[(d.min(63) as usize) * 64 + i.min(63)];
-                    red -= pv as i32 + improving as i32;
-                    red -= self.quiet_history(p, m) / 6000;
-                    red -= self.killers[ply].contains(&Some(m)) as i32;
+                    if quiet {
+                        red -= hist / 7000;
+                        red -= self.killers[ply].contains(&Some(m)) as i32;
+                        red += tt_move.is_some_and(|t| t.is_capture()) as i32;
+                    } else {
+                        red = if see(p, m) < 0 { red - 1 } else { red / 2 - 1 };
+                    }
+                    red += cut as i32 + !improving as i32;
+                    red -= pv as i32 + gives as i32;
                     red = red.clamp(0, (nd - 1).max(0));
                 }
                 let mut r = self
-                    .ab(&q, nd - red, -a - 1, -a, ply + 1, false, ex, true)
+                    .ab(
+                        &q,
+                        qk,
+                        nd - red,
+                        -a - 1,
+                        -a,
+                        ply + 1,
+                        false,
+                        red > 0 || !cut,
+                        ex,
+                        true,
+                    )
                     .map(|v| -v);
                 if red > 0 && matches!(r, Ok(v) if v > a) {
                     r = self
-                        .ab(&q, nd, -a - 1, -a, ply + 1, false, ex, true)
+                        .ab(&q, qk, nd, -a - 1, -a, ply + 1, false, !cut, ex, true)
                         .map(|v| -v);
                 }
                 match r {
-                    Ok(v) if pv && v > a && v < b => {
-                        self.ab(&q, nd, -b, -a, ply + 1, true, ex, true).map(|v| -v)
-                    }
+                    Ok(v) if pv && v > a && v < b => self
+                        .ab(&q, qk, nd, -b, -a, ply + 1, true, false, ex, true)
+                        .map(|v| -v),
                     _ => r,
                 }
             };
-            self.unmake(k);
+            self.unmake(qk);
+            i += 1;
             let v = result?;
             if v > best {
                 best = v;
@@ -912,9 +1124,9 @@ impl Search<'_> {
                         self.killers[ply][0] = Some(m);
                     }
                     let bonus = (16 * d * d + 32 * d).min(1600);
-                    self.learn(p, m, bonus);
+                    self.learn(p, m, bonus, ply);
                     for &other in &quiets {
-                        self.learn(p, other, -bonus);
+                        self.learn(p, other, -bonus, ply);
                     }
                 }
                 break;
@@ -922,6 +1134,10 @@ impl Search<'_> {
             if quiet {
                 quiets.push(m);
             }
+        }
+        if skip.is_some() {
+            // Every other move was missing: the excluded one is forced.
+            return Ok(if i == 0 { a.min(orig) } else { best });
         }
         if first_visit {
             self.tt_put(Entry {
@@ -936,15 +1152,15 @@ impl Search<'_> {
                 } else {
                     Flag::Exact
                 },
-                best: bm.or(e.and_then(|x| x.best)),
+                best: bm.or(tt_move),
+                age: 0,
             });
         }
         Ok(best)
     }
     /// Captures and promotions only, but every evasion when in check.
-    fn qs(&mut self, p: &Chess, mut a: i32, b: i32, ply: usize) -> Result<i32, ()> {
+    fn qs(&mut self, p: &Chess, k: u64, mut a: i32, b: i32, ply: usize) -> Result<i32, ()> {
         self.visit()?;
-        let k = key(p);
         if self.is_draw(p, k) {
             return Ok(self.draw_score(p));
         }
@@ -952,7 +1168,11 @@ impl Search<'_> {
         if ply >= MAXPLY - 1 {
             return Ok(self.eval(p));
         }
-        let e = self.tt_get(self.tt_key(p, k));
+        let tk = self.tt_key(p, k);
+        let first_visit = count(&self.rep, k) <= 1;
+        let orig = a;
+        let mut bm = None;
+        let e = self.tt_get(tk);
         if let Some(e) = e.filter(|_| b - a == 1 && count(&self.rep, k) <= 1) {
             let v = decode_score(e.score, ply);
             if matches!(e.flag, Flag::Exact)
@@ -964,6 +1184,7 @@ impl Search<'_> {
         }
         let mut best = -MATE + ply as i32;
         let mut stand = 0;
+        let mut raw = NO_EVAL;
         let moves = if check {
             let legal = p.legal_moves();
             if legal.is_empty() {
@@ -971,12 +1192,24 @@ impl Search<'_> {
             }
             legal
         } else {
-            stand = e
+            raw = e
                 .map(|e| e.eval)
                 .filter(|&v| v != NO_EVAL)
                 .unwrap_or_else(|| self.eval(p));
+            stand = raw;
             best = stand;
             if stand >= b {
+                if first_visit && e.is_none() {
+                    self.tt_put(Entry {
+                        key: tk,
+                        depth: 0,
+                        score: encode_score(stand, ply),
+                        eval: raw,
+                        flag: Flag::Lower,
+                        best: None,
+                        age: 0,
+                    });
+                }
                 return Ok(stand);
             }
             a = a.max(stand);
@@ -989,7 +1222,15 @@ impl Search<'_> {
             .map(|m| {
                 let quiet = !m.is_capture() && m.promotion().is_none();
                 let s = if quiet { 0 } else { see(p, m) };
-                (s, if quiet { self.quiet_history(p, m) } else { 1 << 20 }, m)
+                (
+                    s,
+                    if quiet {
+                        self.quiet_history(p, m, ply)
+                    } else {
+                        1 << 20
+                    },
+                    m,
+                )
             })
             .collect();
         sorted.sort_by_key(|x| std::cmp::Reverse((x.0, x.1)));
@@ -1002,14 +1243,37 @@ impl Search<'_> {
                 continue;
             }
             let (q, k) = self.make(p, m);
-            let r = self.qs(&q, -b, -a, ply + 1);
+            self.moved[ply] = piece_to(p, m);
+            let r = self.qs(&q, k, -b, -a, ply + 1);
             self.unmake(k);
             let v = -r?;
-            best = best.max(v);
+            if v > best {
+                best = v;
+                if v > a {
+                    bm = Some(m);
+                }
+            }
             if v >= b {
-                return Ok(v);
+                break;
             }
             a = a.max(v);
+        }
+        if first_visit && e.is_none_or(|e| e.depth <= 0) {
+            self.tt_put(Entry {
+                key: tk,
+                depth: 0,
+                score: encode_score(best, ply),
+                eval: raw,
+                flag: if best >= b {
+                    Flag::Lower
+                } else if best > orig {
+                    Flag::Exact
+                } else {
+                    Flag::Upper
+                },
+                best: bm,
+                age: 0,
+            });
         }
         Ok(best)
     }
